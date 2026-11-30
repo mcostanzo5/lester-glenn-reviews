@@ -172,16 +172,33 @@ async function listReviews(env: Env, user: User, url: URL) {
     where.push(`(text LIKE ? OR draft LIKE ? OR reply_text LIKE ?${byName ? " OR reviewer_name LIKE ?" : ""})`);
     args.push(`%${q}%`, `%${q}%`, `%${q}%`, ...(byName ? [`%${q}%`] : []));
   }
+  // Staff filter: someone matched to the roster / nobody named or tagged / a name needing a person picked
+  const staffF = url.searchParams.get("staff_filter");
+  if (staffF === "tagged") where.push("EXISTS (SELECT 1 FROM mentions m WHERE m.review_id = reviews.id AND m.match IN ('auto','manual'))");
+  else if (staffF === "none") where.push("NOT EXISTS (SELECT 1 FROM mentions m WHERE m.review_id = reviews.id AND m.match IN ('auto','manual','ambiguous','unmatched'))");
+  else if (staffF === "conflict") where.push("EXISTS (SELECT 1 FROM mentions m WHERE m.review_id = reviews.id AND m.match IN ('ambiguous','unmatched'))");
   const page = Math.max(0, parseInt(url.searchParams.get("page") || "0", 10) || 0);
+  // Export: bigger pages, plus the staff names on each review
+  const exporting = url.searchParams.get("export") === "1";
+  const size = exporting ? 500 : 50;
   // Inbox order: open escalations, flagged, failed posts, waiting for a draft, drafts ready, approved, older unanswered
   const order = view === "inbox" ? `CASE WHEN ${await hasEscalationCols(env) ? "escalation_open > 0" : "0"} THEN 0 WHEN ${await hasUpdateCols(env) ? "reviewer_updated_at IS NOT NULL" : "0"} THEN 1 ELSE 2 END,
       CASE status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 WHEN 'new' THEN 2 WHEN 'ready' THEN 3 WHEN 'approved' THEN 4 ELSE 5 END, create_time DESC`
     : view === "escalations" ? "escalation_first_at ASC" // longest-waiting first
     : "create_time DESC";
-  const rows = (await env.DB.prepare(`SELECT * FROM reviews WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT 51 OFFSET ?`)
-    .bind(...args, page * 50).all<ReviewRow>()).results;
+  const extra = exporting ? `, (SELECT GROUP_CONCAT(COALESCE(st.full_name, m.name_raw), ', ') FROM mentions m LEFT JOIN staff st ON st.id = m.staff_id
+      WHERE m.review_id = reviews.id AND m.match IN ('auto','manual')) AS staff_names,
+    (SELECT GROUP_CONCAT(m.name_raw, ', ') FROM mentions m WHERE m.review_id = reviews.id AND m.match IN ('ambiguous','unmatched')) AS staff_unresolved` : "";
+  let rows: any[];
+  try {
+    rows = (await env.DB.prepare(`SELECT *${extra} FROM reviews WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .bind(...args, size + 1, page * size).all<ReviewRow>()).results;
+  } catch (e) {
+    if (!staffF && !exporting) throw e;
+    return fail("The staff filter needs the Staff tab set up first (migration 0006).");
+  }
   for (const row of rows) delete (row as any).escalation_details;
-  return json({ reviews: rows.slice(0, 50), more: rows.length > 50, page });
+  return json({ reviews: rows.slice(0, size), more: rows.length > size, page });
 }
 
 let escalationColsReady = false;

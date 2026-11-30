@@ -472,7 +472,12 @@ responded)**, which files it as responded, or **Log & generate draft**, which wr
 a draft and opens it like any review (notes, redraft, thumbs, copy, then **Mark as
 responded**). Logged reviews waiting on a response show in the Inbox.
 
-**All reviews** has a multi-select **Sites** filter (Google, DealerRater, Cars.com,
+**All reviews** has a **Staff** filter (Staff tagged: someone matched to the roster;
+No staff: nobody named or tagged; Needs a person picked: a name that matched no one
+or more than one person) and **Export to Excel**, which downloads every review in
+the current view (all filters and the store on the left) with staff, reply and
+escalation columns, plus a Filters sheet recording the view. It also has a
+multi-select **Sites** filter (Google, DealerRater, Cars.com,
 Facebook, Yelp, and the rest, plus Other for anything else).
 
 ## Manual escalations (other review sites)

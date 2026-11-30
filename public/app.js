@@ -193,11 +193,16 @@ function setView(view) {
 
 /* ---------- Review lists ---------- */
 
-async function loadList(append = false) {
-  const q = new URLSearchParams({ view: state.view, page: String(state.page) });
+function listQuery(page) {
+  const q = new URLSearchParams({ view: state.view, page: String(page) });
   if (state.rooftop) q.set("rooftop", state.rooftop);
   if (state.view === "all") for (const [k, v] of Object.entries(state.filters)) if (v && !(k === "days" && v === "custom")) q.set(k, v);
   if (state.view === "escalations" && state.staleOnly) q.set("stale", "1");
+  return q;
+}
+
+async function loadList(append = false) {
+  const q = listQuery(state.page);
   const v = $("#view");
   if (!append) v.innerHTML = filtersHtml() + `<div class="empty-state">Loading reviews\u2026</div>`;
   bindFilters();
@@ -226,12 +231,15 @@ function filtersHtml() {
     <select id="fDays">${opt("", "Any time", f.days)}${opt("7", "Last 7 days", f.days)}${opt("30", "Last 30 days", f.days)}${opt("90", "Last 90 days", f.days)}${opt("365", "Last 12 months", f.days)}${opt("custom", "Custom range\u2026", f.days)}</select>
     <label class="sr" for="fStars">Rating</label>
     <select id="fStars">${opt("", "Any rating", f.stars)}${opt("low", "3 stars or less", f.stars)}${opt("high", "4 and 5 stars", f.stars)}</select>
+    <label class="sr" for="fStaff">Staff</label>
+    <select id="fStaff">${opt("", "Any staff", f.staff_filter)}${opt("tagged", "Staff tagged", f.staff_filter)}${opt("none", "No staff", f.staff_filter)}${opt("conflict", "Needs a person picked", f.staff_filter)}</select>
     <details class="sites-pick" id="fSites"><summary>${f.sites ? `Sites: ${esc(f.sites.split(",").join(", "))}` : "All sites"}</summary>
       <div class="sites-menu">${["Google", "DealerRater", "Cars.com", ...(state.me.sources || []).filter((x) => !["DealerRater", "Cars.com"].includes(x)), "Other"]
         .map((x) => `<label class="check"><input type="checkbox" value="${esc(x)}" ${(f.sites || "").split(",").includes(x) ? "checked" : ""}> ${esc(x)}</label>`).join("")}
         <button type="button" class="btn quiet" id="fSitesClear">All sites</button></div></details>
     <label class="sr" for="fQ">Search</label>
     <input type="search" id="fQ" placeholder="Search reviews, replies, and reviewer names" value="${esc(f.q)}">
+    <button class="btn" id="exportXlsx" type="button" title="Download every review in this view as an Excel file">Export to Excel</button>
     ${f.days === "custom" ? `<div class="custom-range">
       <label>From <input type="date" id="fStart" value="${esc(f.start)}" max="${new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" })}"></label>
       <label>To <input type="date" id="fEnd" value="${esc(f.end)}" max="${new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" })}"></label>
@@ -248,7 +256,8 @@ function bindFilters() {
     let start = custom && $("#fStart") ? $("#fStart").value : "", end = custom && $("#fEnd") ? $("#fEnd").value : "";
     if (start && end && start > end) [start, end] = [end, start];
     const sites = [...document.querySelectorAll("#fSites input:checked")].map((i) => i.value).join(",");
-    state.filters = { status: $("#fStatus").value, stars: $("#fStars").value, q: $("#fQ").value.trim(), days: $("#fDays").value, start, end, source: state.filters.source || "", sites };
+    state.filters = { status: $("#fStatus").value, stars: $("#fStars").value, q: $("#fQ").value.trim(), days: $("#fDays").value, start, end, source: state.filters.source || "", sites,
+      staff_filter: $("#fStaff").value, ...(state.filters.staff ? { staff: state.filters.staff } : {}) };
     state.page = 0;
     loadList();
   };
@@ -257,6 +266,8 @@ function bindFilters() {
   if ($("#fStart")) { $("#fStart").onchange = apply; $("#fEnd").onchange = apply; }
   if ($("#fClearRange")) $("#fClearRange").onclick = () => { $("#fStart").value = ""; $("#fEnd").value = ""; apply(); };
   $("#fStars").onchange = apply;
+  $("#fStaff").onchange = apply;
+  if ($("#exportXlsx")) $("#exportXlsx").onclick = (e) => exportReviews(e.target);
   document.querySelectorAll("#fSites input").forEach((i) => (i.onchange = () => { apply(); setTimeout(() => { const d = $("#fSites"); if (d) d.open = true; }, 0); }));
   if ($("#fSitesClear")) $("#fSitesClear").onclick = () => { document.querySelectorAll("#fSites input").forEach((i) => (i.checked = false)); apply(); };
   let t;
@@ -1215,6 +1226,61 @@ function bindRoster() {
     try { await api("/api/staff/roster", { method: "POST", body: { op: "delete", id: +tr.dataset.staff } }); toast("Removed"); renderStaff(); }
     catch (err) { toast(err.message, true); }
   }));
+}
+
+/* ---------- Export the All reviews view to Excel ---------- */
+
+const STATUS_TEXT = (r) => (STATUS[r.status] || [r.status])[0];
+
+async function exportReviews(btn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = "Gathering reviews\u2026";
+  try {
+    await loadScript("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
+    const all = [];
+    for (let page = 0; page < 60; page++) {
+      const q = listQuery(page); q.set("export", "1");
+      const d = await api(`/api/reviews?${q}`);
+      all.push(...d.reviews);
+      btn.textContent = `Gathering reviews\u2026 ${all.length}`;
+      if (!d.more) break;
+    }
+    if (!all.length) { toast("Nothing in this view to export.", true); return; }
+    const day = (iso) => (iso ? new Date(iso).toLocaleDateString("en-US", { timeZone: "America/New_York" }) : "");
+    const rows = all.map((r) => ({
+      "Date posted": day(r.create_time),
+      "Store": storeName(r.rooftop_key),
+      "Site": r.source || "Google",
+      "Reviewer": r.reviewer_name || "",
+      "Stars": r.stars || "",
+      "Review": r.text || "",
+      "Status": STATUS_TEXT(r),
+      "Our reply": r.reply_text || "",
+      "Replied on": day(r.reply_time),
+      "Staff tagged": r.staff_names || "",
+      "Names needing a person picked": r.staff_unresolved || "",
+      "Escalations sent": r.escalation_count || 0,
+      "Escalation open": r.escalation_open ? "Yes" : "",
+      "Escalation outcome": r.escalation_outcome ? (OUTCOME_LABELS[r.escalation_outcome] || r.escalation_outcome) : "",
+      "Updated by reviewer": r.reviewer_updated_at ? day(r.reviewer_updated_at) : "",
+      "Link": r.source_url || "",
+    }));
+    const ws = window.XLSX.utils.json_to_sheet(rows);
+    ws["!cols"] = [12, 30, 12, 20, 6, 60, 18, 50, 12, 28, 24, 10, 10, 26, 12, 30].map((w) => ({ wch: w }));
+    ws["!autofilter"] = { ref: ws["!ref"] };
+    const wb = window.XLSX.utils.book_new();
+    window.XLSX.utils.book_append_sheet(wb, ws, "Reviews");
+    const f = state.filters;
+    const about = [["Exported", new Date().toLocaleString("en-US")], ["Store", state.rooftop ? storeName(state.rooftop) : "All stores"],
+      ["Status", f.status || "Any"], ["Time", f.days === "custom" ? `${f.start || ""} to ${f.end || ""}` : f.days ? `Last ${f.days} days` : "Any time"],
+      ["Rating", f.stars || "Any"], ["Sites", f.sites || "All"], ["Staff", ({ tagged: "Staff tagged", none: "No staff", conflict: "Needs a person picked" })[f.staff_filter] || "Any"],
+      ["Search", f.q || ""], ["Reviews", all.length]];
+    window.XLSX.utils.book_append_sheet(wb, window.XLSX.utils.aoa_to_sheet(about), "Filters");
+    const name = `reviews-${(state.rooftop ? storeName(state.rooftop) : "all-stores").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    window.XLSX.writeFile(wb, name);
+    toast(`Exported ${all.length} review${all.length === 1 ? "" : "s"}`);
+  } catch (err) { toast(err.message, true); }
+  finally { btn.disabled = false; btn.textContent = old; }
 }
 
 /* ---------- Email the Statistics page ---------- */
