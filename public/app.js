@@ -1,6 +1,6 @@
 "use strict";
 
-const state = { me: null, view: "inbox", rooftop: "", filters: { status: "", stars: "", q: "", days: "", start: "", end: "" }, page: 0, rows: [], selected: null, statsDays: 90, statsStart: "", statsEnd: "" };
+const state = { me: null, view: "inbox", rooftop: "", filters: { status: "", stars: "", q: "", days: "", start: "", end: "" }, page: 0, rows: [], selected: null, statsPeriod: "", statsStart: "", statsEnd: "" };
 
 const STATUS = {
   new: ["Waiting for draft", ""],
@@ -226,7 +226,7 @@ function filtersHtml() {
   return `<form class="filters" id="filters" role="search" onsubmit="return false">
     <label class="sr" for="fStatus">Status</label>
     <select id="fStatus">${opt("", "Any status", f.status)}${opt("open", "Not answered", f.status)}${opt("answered", "Answered", f.status)}
-      ${opt("pending", "Needs review", f.status)}${opt("noreply", "No reply on the site yet", f.status)}${opt("dismissed", "Dismissed", f.status)}${opt("removed", "Removed from Google", f.status)}${opt("old_unanswered", "Not answered, over 14 days old", f.status)}</select>
+      ${opt("pending", "Needs review", f.status)}${opt("noreply", "No reply on the site yet", f.status)}${opt("needsreply", "Still unanswered (as on Statistics)", f.status)}${opt("dismissed", "Dismissed", f.status)}${opt("removed", "Removed from Google", f.status)}${opt("old_unanswered", "Not answered, over 14 days old", f.status)}</select>
     <label class="sr" for="fDays">Time range</label>
     <select id="fDays">${opt("", "Any time", f.days)}${opt("7", "Last 7 days", f.days)}${opt("30", "Last 30 days", f.days)}${opt("90", "Last 90 days", f.days)}${opt("365", "Last 12 months", f.days)}${opt("custom", "Custom range\u2026", f.days)}</select>
     <label class="sr" for="fStars">Rating</label>
@@ -1299,7 +1299,8 @@ function statsLabel(days) {
     const f = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "";
     return state.statsStart && state.statsEnd ? `${f(state.statsStart)} to ${f(state.statsEnd)}` : state.statsStart ? `Since ${f(state.statsStart)}` : `Through ${f(state.statsEnd)}`;
   }
-  return days === 0 ? "All time" : days === 365 ? "Last 12 months" : `Last ${days} days`;
+  const p = state.statsPeriod || "";
+  return /^\d{4}-\d{2}$/.test(p) ? new Date(p + "-15T12:00:00Z").toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" }) : "All time";
 }
 
 /** The Statistics page as a PDF (letter pages), built in the browser. Returns base64. */
@@ -1336,7 +1337,7 @@ async function openStatsEmail(days) {
   const label = statsLabel(days);
   const store = state.rooftop || "";
   const scopeName = store ? storeName(store) : "All stores";
-  const params = days === -1 ? { days: 0, start: state.statsStart, end: state.statsEnd } : { days };
+  const params = { days: 0, start: state.statsStart, end: state.statsEnd };
   const dlg = document.createElement("dialog");
   dlg.className = "outcome-dialog report-dialog";
   dlg.innerHTML = `<h3>Email review report: ${esc(scopeName)}, ${esc(label)}</h3>
@@ -1565,18 +1566,34 @@ function lastDay(ym) {
 async function renderStats() {
   const v = $("#view");
   closeDetail();
-  const days = state.statsDays; // -1 means custom range
+  // A month ("2026-12") or "custom"; defaults to the current month
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+  if (!state.statsPeriod) state.statsPeriod = today.slice(0, 7);
+  const period = state.statsPeriod;
+  const custom = period === "custom";
+  const days = custom ? -1 : 0;
+  if (!custom) { state.statsStart = period + "-01"; state.statsEnd = lastDay(period); }
+  const months = [];
+  for (let i = 0; i < 25; i++) {
+    const d = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) - 1 - i, 1));
+    months.push([d.toISOString().slice(0, 7), d.toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" })]);
+  }
   const range = `<div class="filters"><label for="sDays" class="sr">Time range</label>
-    <select id="sDays">${[[30, "Last 30 days"], [90, "Last 90 days"], [365, "Last 12 months"], [0, "All time"], [-1, "Custom range\u2026"]]
-      .map(([d, l]) => `<option value="${d}" ${d === days ? "selected" : ""}>${l}</option>`).join("")}</select>
+    <select id="sDays">${months.concat([["custom", "Custom range\u2026"]])
+      .map(([d, l]) => `<option value="${d}" ${d === period ? "selected" : ""}>${l}</option>`).join("")}</select>
     ${state.me.role === "admin" || state.me.role === "manager" ? `<button class="btn" id="emailStats" type="button">Email report</button>` : ""}
-    ${days === -1 ? `<div class="custom-range">
+    ${custom ? `<div class="custom-range">
       <label>From <input type="date" id="sStart" value="${esc(state.statsStart)}" max="${today}"></label>
-      <label>To <input type="date" id="sEnd" value="${esc(state.statsEnd)}" max="${today}"></label></div>` : ""}</div>`;
+      <label>To <input type="date" id="sEnd" value="${esc(state.statsEnd)}"></label></div>` : ""}</div>`;
   const bindRange = () => {
     if ($("#emailStats")) $("#emailStats").onclick = () => openStatsEmail(days);
-    $("#sDays").onchange = (e) => { state.statsDays = parseInt(e.target.value, 10); renderStats(); };
+    $("#sDays").onchange = (e) => {
+      const was = state.statsPeriod;
+      state.statsPeriod = e.target.value;
+      // Custom starts from the month that was showing, so it can be adjusted from there
+      if (state.statsPeriod === "custom" && was !== "custom") { state.statsStart = was + "-01"; state.statsEnd = lastDay(was); }
+      renderStats();
+    };
     const dates = () => {
       let a = $("#sStart").value, b = $("#sEnd").value;
       if (a && b && a > b) [a, b] = [b, a];
@@ -1587,7 +1604,7 @@ async function renderStats() {
   v.innerHTML = range + `<div class="empty-state">${days === -1 && !state.statsStart && !state.statsEnd ? "Pick a start and end date." : "Crunching the numbers\u2026"}</div>`;
   bindRange();
   if (days === -1 && !state.statsStart && !state.statsEnd) return;
-  const q = new URLSearchParams(days === -1 ? { days: "0", start: state.statsStart, end: state.statsEnd } : { days: String(days) });
+  const q = new URLSearchParams({ days: "0", start: state.statsStart, end: state.statsEnd });
   if (state.rooftop) q.set("rooftop", state.rooftop);
   let s;
   try { s = await api(`/api/stats?${q}`); } catch (e) {
@@ -1649,7 +1666,7 @@ async function renderStats() {
       <td class="num"><b>${fmtPct(t.withVol, t.sold + t.ros)}</b></td>`;
   };
   const table = s.rooftops.length ? `<div class="panel"><h3>By store</h3>
-    <p class="note"><b>Reviews</b> counts every site in this range, with the breakdown underneath. Rating, response rate, reply time and unanswered cover Google.
+    <p class="note"><b>Reviews</b> counts every site in this range, with the breakdown underneath. Rating, response rate and reply time cover Google. <b>Unanswered</b> counts Google reviews in this range with no reply, plus every open escalation with no reply on any site, whenever it was posted.
       Response rates under 80% show in red. Open escalations counts every site and any posting date. Oldest open is the longer wait of the oldest unanswered review (from when it was posted) and the oldest open escalation (from when it was first escalated), red after 3 days.
       <b>Sold</b> and <b>ROs</b> are entered for this date range (enter whole months once, and multi-month ranges add them up); <b>Review rate</b> is reviews divided by customers (sold plus ROs).
       ${s.range ? "" : "<b>Pick a date range to enter sold and RO counts.</b>"}</p>
@@ -1658,10 +1675,16 @@ async function renderStats() {
     <th class="num">Sold</th><th class="num">ROs</th><th class="num">Cus&shy;tomers</th><th class="num">Review<br>rate</th></tr></thead>
     <tbody>${rows}</tbody>${s.rooftops.length > 1 ? `<tfoot><tr class="total-row" id="byStoreTotal">${totals()}</tr></tfoot>` : ""}</table></div></div>` : "";
   const bindVolumes = () => {
-    v.querySelectorAll(".vol-input").forEach((inp) => (inp.onchange = async () => {
+    v.querySelectorAll(".vol-input").forEach((inp) => {
+      const tr0 = inp.closest("tr");
+      let timer = null, last = tr0.querySelector('[data-vol="sold"]').value + "|" + tr0.querySelector('[data-vol="ros"]').value;
+      const save = async () => {
+      clearTimeout(timer);
       const key = inp.dataset.store, row = s.rooftops.find((r) => r.rooftop_key === key);
       const tr = inp.closest("tr");
       const sold = tr.querySelector('[data-vol="sold"]').value, ros = tr.querySelector('[data-vol="ros"]').value;
+      if (last === sold + "|" + ros) return; // nothing changed since the last save
+      last = sold + "|" + ros;
       try {
         await api("/api/stats/volumes", { method: "POST", body: { rooftop: key, start: s.range.start, end: s.range.end, sold, ros } });
         row.sold = sold === "" ? null : +sold; row.ros = ros === "" ? null : +ros; row.volumes_from = "range";
@@ -1670,8 +1693,12 @@ async function renderStats() {
         tr.querySelector("[data-rrate]").innerHTML = `<b>${fmtPct(row.all_total || 0, c)}</b>`;
         if ($("#byStoreTotal")) $("#byStoreTotal").innerHTML = totals();
         inp.classList.add("saved"); setTimeout(() => inp.classList.remove("saved"), 900);
-      } catch (err) { toast(err.message, true); }
-    }));
+      } catch (err) { last = null; toast(err.message, true); }
+      };
+      inp.oninput = () => { clearTimeout(timer); timer = setTimeout(save, 700); };
+      inp.onchange = save;
+      inp.onblur = save;
+    });
   };
 
   const dist = [5, 4, 3, 2, 1].map((n) => {
@@ -1700,9 +1727,7 @@ async function renderStats() {
   v.querySelectorAll("[data-open-unanswered]").forEach((b) => (b.onclick = () => {
     // Open All reviews filtered to the same unanswered reviews this number counts
     if (b.dataset.openUnanswered) state.rooftop = b.dataset.openUnanswered;
-    state.filters = state.statsDays === -1
-      ? { status: "noreply", stars: "", q: "", days: "custom", start: state.statsStart, end: state.statsEnd, source: "google" }
-      : { status: "noreply", stars: "", q: "", days: state.statsDays ? String(state.statsDays) : "", start: "", end: "", source: "google" };
+    state.filters = { status: "needsreply", stars: "", q: "", days: "custom", start: state.statsStart, end: state.statsEnd };
     renderRail();
     setView("all");
   }));

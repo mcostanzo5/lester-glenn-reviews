@@ -27,6 +27,17 @@ const OPEN_SQL = "('new','pending','ready','approved','error','old_unanswered','
 const HAS_REPLY = `(status IN ${ANSWERED_SQL} OR (status IN ${OPEN_SQL} AND reply_text IS NOT NULL))`;
 const NO_REPLY = `(status IN ${OPEN_SQL} AND reply_text IS NULL)`;
 
+/** "Still unanswered" on Statistics: Google reviews posted in the range with no reply, plus every open
+ *  escalation with no reply on any site, whenever it was posted. Each review counts once. */
+function needsReplySql(from: string | null, to: string | null, hasSrc: boolean, hasEsc: boolean): { sql: string; args: unknown[]; google: string } {
+  const g: string[] = [hasSrc ? "source IS NULL" : "1"]; const args: unknown[] = [];
+  if (from) { g.push("create_time >= ?"); args.push(from); }
+  if (to) { g.push("create_time < ?"); args.push(to); }
+  const google = `(${g.join(" AND ")})`;
+  const sql = `(status != 'removed' AND ${NO_REPLY} AND (${google}${hasEsc ? " OR escalation_open > 0" : ""}))`;
+  return { sql, args, google };
+}
+
 export const OUTSIDE_SOURCES = ["DealerRater", "Yelp", "Facebook", "Cars.com", "CarGurus", "BBB", "Edmunds", "Autotrader"];
 
 let sourceColReady = false;
@@ -136,13 +147,20 @@ async function listReviews(env: Env, user: User, url: URL) {
   else if (status === "open") where.push(`status IN ${OPEN_SQL}`);
   else if (status === "answered") where.push(`status IN ${ANSWERED_SQL}`);
   else if (status === "noreply") where.push(NO_REPLY);
-  else if (status) { where.push("status = ?"); args.push(status); }
+  else if (status && status !== "needsreply") { where.push("status = ?"); args.push(status); }
   const days = parseInt(url.searchParams.get("days") || "", 10);
-  if (days > 0) { where.push("create_time >= ?"); args.push(new Date(Date.now() - days * 86400_000).toISOString()); }
   // Custom range: whole days in Eastern time, end date included
   const days2 = dayRange(url.searchParams.get("start") || "", url.searchParams.get("end") || "");
-  if (days2.start) { where.push("create_time >= ?"); args.push(days2.start); }
-  if (days2.end) { where.push("create_time < ?"); args.push(days2.end); }
+  if (status === "needsreply" && view !== "inbox" && view !== "escalations") {
+    // Matches Statistics' "Still unanswered": the date range applies to Google reviews only; open escalations always count
+    const from = days2.start || (days > 0 ? new Date(Date.now() - days * 86400_000).toISOString() : null);
+    const nr = needsReplySql(from, days2.end || null, await hasSourceCol(env), await hasEscalationCols(env));
+    where.push(nr.sql); args.push(...nr.args);
+  } else {
+    if (days > 0) { where.push("create_time >= ?"); args.push(new Date(Date.now() - days * 86400_000).toISOString()); }
+    if (days2.start) { where.push("create_time >= ?"); args.push(days2.start); }
+    if (days2.end) { where.push("create_time < ?"); args.push(days2.end); }
+  }
   const sites = (url.searchParams.get("sites") || "").split(",").map((x) => x.trim()).filter(Boolean);
   if (sites.length && (await hasSourceCol(env))) {
     const known = ["DealerRater", "Cars.com", ...OUTSIDE_SOURCES];
@@ -636,6 +654,16 @@ async function stats(env: Env, user: User, url: URL) {
     return row;
   };
   for (const [k, n] of openEsc) { const row = ensure(k); row.open_escalations = n; row.oldest_open = earliest(row.oldest_open, oldestEsc.get(k)); }
+  // Still unanswered: Google reviews in the range with no reply plus open escalations with no reply (any site, any date)
+  const needs = new Map<string, number>();
+  {
+    const sc = scope(user, env, url.searchParams.get("rooftop"));
+    const nr = needsReplySql(from, to, await hasSourceCol(env), await hasEscalationCols(env));
+    for (const r of (await env.DB.prepare(`SELECT rooftop_key, COUNT(*) AS n FROM reviews WHERE ${sc.sql} AND ${nr.sql} GROUP BY rooftop_key`)
+      .bind(...sc.args, ...nr.args).all<{ rooftop_key: string; n: number }>()).results) needs.set(r.rooftop_key, r.n);
+  }
+  for (const row of storeRows) { row.open_google = row.open || 0; row.open = needs.get(row.rooftop_key) || 0; }
+  for (const [k, n] of needs) { const row = ensure(k); row.open = n; row.open_google = row.open_google || 0; }
   for (const k of allSites.keys()) ensure(k);
   const one = url.searchParams.get("rooftop");
   if (one && canSee(user, one)) ensure(one);
@@ -649,7 +677,8 @@ async function stats(env: Env, user: User, url: URL) {
   }
   return json({
     days,
-    overall: { ...(overall.results[0] as any), open_escalations: [...openEsc.values()].reduce((a, n) => a + n, 0) },
+    overall: { ...(overall.results[0] as any), open_google: (overall.results[0] as any).open || 0,
+      open: [...needs.values()].reduce((a, n) => a + n, 0), open_escalations: [...openEsc.values()].reduce((a, n) => a + n, 0) },
     rooftops: storeRows,
     range: rangeDays,
     monthly: monthly.results,
